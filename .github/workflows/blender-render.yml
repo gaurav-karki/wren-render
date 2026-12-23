@@ -13,6 +13,7 @@ on:
       chunks:  { description: 'parallel jobs (max 20)', default: '10' }
       pct:     { description: 'resolution percent', default: '100' }
       samples: { description: 'Cycles samples', default: '32' }
+      step_min: { description: 'render step limit, minutes (lower it only to test the timeout path)', default: '330' }
 
 jobs:
   plan:
@@ -33,7 +34,7 @@ jobs:
   render:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 340
+    timeout-minutes: 340   # render step stops at 330 so its frames can still be uploaded
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
@@ -59,6 +60,8 @@ jobs:
           mkdir work && cd work && unzip -q "../${{ inputs.scene }}.zip"
           for z in $(find . -name '*.zip'); do d="${z%.zip}"; mkdir -p "$d"; unzip -qo "$z" -d "$d"; rm "$z"; done
       - name: Render ${{ matrix.a }}-${{ matrix.b }}
+        id: render
+        timeout-minutes: ${{ fromJSON(inputs.step_min) }}   # default 330: keep equal to STEP_LIMIT_MIN in stickman-studio scripts/farm/chunk-guard.ts
         working-directory: work
         env:
           ENGINE: CYCLES
@@ -67,8 +70,51 @@ jobs:
           mkdir -p ../frames; t=$(date +%s)
           ../blender-4.5.16-linux-x64/blender -b -t 0 -P "${{ inputs.script }}" -- "$PWD/../frames/f" ${{ matrix.a }} ${{ matrix.b }} ${{ inputs.pct }} 2>&1 | grep -E "Saved|Error|Traceback|File \"" | tail -30
           n=$(ls ../frames | wc -l); dt=$(( $(date +%s) - t )); echo "RENDERED $n frames in $dt s" | tee ../frames/timing-${{ matrix.a }}.txt
+      # Runs on success, failure, timeout and cancel. The render step's exit code proves nothing (it ends in `| tail`),
+      # so completeness is decided by counting whole PNGs. Only render.py/drive.py promise fNNNNN.png names; other scripts
+      # (e.g. scripts/wren/n001v8_farm.py) can only be judged by whether the step ended normally.
+      - name: Seal frames
+        id: seal
+        if: always()
+        run: |
+          python3 - <<'E'
+          import glob, json, os
+          a, b = ${{ matrix.a }}, ${{ matrix.b }}
+          os.makedirs("frames", exist_ok=True)
+          skip = set()
+          for j in ("work/blender/job.json", "work/blender/job_render.json"):
+              if os.path.isfile(j):
+                  skip |= set(json.load(open(j)).get("skip", []))
+          for p in glob.glob("frames/*.png"):      # killed mid-write: must not pass as a frame
+              if not open(p, "rb").read().endswith(b"IEND\xaeB`\x82"):
+                  os.rename(p, p + ".truncated")
+          for p in glob.glob("frames/stats-*.json"):
+              try:
+                  json.loads(open(p, 'rb').read())
+              except ValueError:
+                  os.rename(p, p + ".truncated")
+          want = [f for f in range(a, b + 1) if f not in skip]
+          miss = [f for f in want if not os.path.isfile(f"frames/f{f:05d}.png")]
+          name = f"frames-{a}"
+          partial = bool(miss)
+          if "${{ inputs.script }}" not in ("blender/render.py", "blender/drive.py"):
+              partial = "${{ steps.render.outcome }}" != "success"
+              if partial:
+                  name = f"PARTIAL-frames-{a}-uncounted"
+                  print(f"::error::PARTIAL chunk {a}-{b}: render step did not finish")
+          elif miss:
+              name = f"PARTIAL-frames-{a}-{len(want) - len(miss)}of{len(want)}"
+              open("frames/PARTIAL.txt", "w").write(f"frames {a}-{b}: missing {miss}\n")
+              print(f"::error::PARTIAL chunk {a}-{b}: missing {miss}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"name={name}\npartial={'1' if partial else ''}\n")
+          E
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: frames-${{ matrix.a }}
+          name: ${{ steps.seal.outputs.name || format('PARTIAL-frames-{0}-unsealed', matrix.a) }}
           path: frames/
           retention-days: 1
+      - name: Fail if partial
+        if: always() && steps.seal.outputs.partial != ''
+        run: exit 1
