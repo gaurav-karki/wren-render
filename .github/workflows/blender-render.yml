@@ -109,12 +109,35 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as o:
               o.write(f"name={name}\npartial={'1' if partial else ''}\n")
           E
+      # Artifacts on a PUBLIC repo are downloadable by anyone for the whole retention window, so the
+      # frames are encrypted with the same key and cipher as the scene bundle before they ever leave
+      # the runner. Owner's decision, 25 Dec, option (a): keep rendering on the public farm, encrypt
+      # the frames too.
+      #
+      # The uploaded path is a single file OUTSIDE frames/, so a failure here cannot fall back to
+      # uploading the PNGs: if the encrypt step dies, that path holds nothing and the upload is empty.
+      # Never change `path:` back to a directory that contains plaintext frames.
+      - name: Encrypt frames
+        if: always()
+        run: |
+          set -e
+          test -n "$SCENE_KEY"          # Get scene would already have failed without it; belt and braces
+          mkdir -p frames
+          tar -C frames -cf "$RUNNER_TEMP/frames.tar" .
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCENE_KEY \
+                 -in "$RUNNER_TEMP/frames.tar" -out "$RUNNER_TEMP/frames.tar.enc"
+          rm -f "$RUNNER_TEMP/frames.tar"
+          echo "SEALED $(stat -c %s "$RUNNER_TEMP/frames.tar.enc") bytes encrypted"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: ${{ steps.seal.outputs.name || format('PARTIAL-frames-{0}-unsealed', matrix.a) }}
-          path: frames/
-          retention-days: 7
+          path: ${{ runner.temp }}/frames.tar.enc
+          # 30, not 7, and NOT settable from the account. A per-upload retention-days OVERRIDES the
+          # repository default, so raising retention on the account would appear to succeed while the
+          # frames still died at 7 days. On a multi-day render the first chunks expire before the last
+          # land, and an expired artifact cannot be recovered - only re-rendered. Change it HERE.
+          retention-days: 30
       - name: Fail if partial
         if: always() && steps.seal.outputs.partial != ''
         run: exit 1
