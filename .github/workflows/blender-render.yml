@@ -114,7 +114,7 @@ jobs:
         with:
           name: ${{ steps.seal.outputs.name || format('PARTIAL-frames-{0}-unsealed', matrix.a) }}
           path: frames/
-          retention-days: 1
+          retention-days: 7
       - name: Fail if partial
         if: always() && steps.seal.outputs.partial != ''
         run: exit 1
